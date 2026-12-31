@@ -1,9 +1,9 @@
-# Yi Camera Viewer
+# Doggie Cam
 
-A small Mac app for watching a YI Dome Camera 1080p (YHS-2016) on your home network, with pan/tilt, HD/SD, snapshots and full screen. It talks to the camera directly over RTSP, so it works without Yi's cloud.
+A small Mac app for watching a YI Dome Camera 1080p (YHS-2016) on your home network, with pan/tilt, HD/SD, snapshots, full screen and a browser for recorded clips. It talks to the camera directly over RTSP, so it works without Yi's cloud.
 
 - **Setup guide:** [SETUP.md](SETUP.md): preparing the SD card, installing yi-hack-v5 on the camera, and connecting.
-- **App source:** `YiCamera/Sources` (Swift, AppKit). Build with `YiCamera/build.sh`; it needs only Apple's Command Line Tools.
+- **App source:** `DoggieCam/Sources` (Swift, AppKit). Build with `DoggieCam/build.sh`; it needs only Apple's Command Line Tools.
 
 ## Third-party firmware
 

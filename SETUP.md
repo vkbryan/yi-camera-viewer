@@ -41,9 +41,9 @@ Use any of these:
 
 ## 4. Open the viewer
 
-1. Drag **YiCamera › Yi Camera.app** into your **Applications** folder.
+1. Drag **DoggieCam › Doggie Cam.app** into your **Applications** folder.
 2. Open it. The app isn't from the App Store, so the first time you'll need to **right-click › Open**, or allow it in System Settings › Privacy & Security.
-3. If macOS asks to let Yi Camera **find devices on your local network**, click **Allow**.
+3. If macOS asks to let Doggie Cam **find devices on your local network**, click **Allow**.
 4. Enter the camera's IP address and click **Connect**. Leave the username and password blank, unless you add a password on the camera's web page later; then enter the same one here.
 
 ### Using it
@@ -51,8 +51,9 @@ Use any of these:
 | | |
 |---|---|
 | Pan / tilt | arrow buttons in the bottom bar, or the keyboard arrow keys (hold to keep moving) |
-| HD / SD | toggle in the bar, or ⌘D. SD uses less Wi-Fi. |
-| Snapshot | camera button or ⌘S. Saves to Pictures › Yi Camera. |
+| HD / SD | toggle in the bar, or ⌘D. HD needs a good Wi-Fi signal at the camera. If the signal is too weak, it switches to SD by itself; ⌘R tries HD again. |
+| Snapshot | camera button or ⌘S. Saves to Pictures › Doggie Cam. |
+| Recorded clips | film button or ⌘B. Pick a day, then a clip. Clips download from the camera first, which can take 15 seconds or more. The save button copies one to Movies › Doggie Cam. |
 | Full screen | double-click the video, or ⌃⌘F |
 | Keep on top | ⌘T keeps a small window floating above other apps |
 | Reconnect | ⌘R. It also reconnects automatically after Wi-Fi drops or your Mac wakes. |
@@ -62,8 +63,14 @@ The controls fade out after a few seconds; move the mouse to bring them back.
 
 ## Optional: go fully offline
 
-On the camera's web page (`http://<camera IP>`), go to **Configuration** and turn on **Disable cloud**. The camera then stops talking to Yi's servers entirely. The Yi app will stop working, but this viewer keeps working. Set a username and password there too, then enter them in the viewer's settings.
+On the camera's web page (`http://<camera IP>`), go to **Configuration** and turn on **Disable cloud**. The camera then stops running Yi's upload and remote-viewing programs. The Yi app will stop working, but this viewer keeps working. To rule out any contact with Yi, block the camera's internet access at your router.
+
+Disabling the cloud also stops motion recording unless **Record without cloud** is on. Clips stay on the SD card, and the oldest are deleted when it fills up.
+
+Changes take effect after the camera restarts. Allow 2–3 minutes for video to come back.
+
+Set a username and password there too, then enter them in the viewer's settings.
 
 ## Rebuilding the app
 
-The source is in `YiCamera/Sources`. To rebuild, run `YiCamera/build.sh` (needs only Apple's Command Line Tools).
+The source is in `DoggieCam/Sources`. To rebuild, run `DoggieCam/build.sh` (needs only Apple's Command Line Tools).
