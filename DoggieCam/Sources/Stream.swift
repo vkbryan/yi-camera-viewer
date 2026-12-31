@@ -19,6 +19,8 @@ final class TCPSocket {
     private var buffer = [UInt8]()
     private var start = 0
     private var chunk = [UInt8](repeating: 0, count: 65536)
+    /// Once this passes, reads fail even if data is still trickling in.
+    var deadline = Date.distantFuture
 
     init(host: String, port: Int, timeout: Int) throws {
         var hints = addrinfo()
@@ -44,8 +46,13 @@ final class TCPSocket {
         var on: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: timeout, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setReadTimeout(timeout)
+    }
+
+    func setReadTimeout(_ seconds: Int) {
+        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
 
     private static func connect(_ s: Int32, _ addr: UnsafeMutablePointer<sockaddr>, _ len: socklen_t, _ timeout: Int) -> Bool {
@@ -62,8 +69,28 @@ final class TCPSocket {
         return err == 0
     }
 
-    /// Unblocks a pending read from another thread.
-    func interrupt() { if fd >= 0 { shutdown(fd, SHUT_RDWR) } }
+    /// Unblocks a pending read from another thread. Writing still works, so the session can be ended properly.
+    func interrupt() { if fd >= 0 { shutdown(fd, SHUT_RD) } }
+
+    /// The camera's address, with a different port.
+    func peerAddress(port: UInt16) -> (sockaddr_storage, socklen_t)? {
+        var address = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let ok = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &length) == 0 }
+        }
+        guard ok else { return nil }
+        withUnsafeMutableBytes(of: &address) { $0.storeBytes(of: port.bigEndian, toByteOffset: 2, as: UInt16.self) }
+        return (address, length)
+    }
+
+    /// Waits for data here or on `other`, and says which of them has some.
+    func wait(with other: Int32, milliseconds: Int32) -> (here: Bool, other: Bool) {
+        if start < buffer.count { return (true, false) }
+        var fds = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0), pollfd(fd: other, events: Int16(POLLIN), revents: 0)]
+        guard poll(&fds, 2, milliseconds) > 0 else { return (false, false) }
+        return (fds[0].revents != 0, fds[1].revents != 0)
+    }
 
     func close() {
         if fd >= 0 { Darwin.close(fd); fd = -1 }
@@ -88,7 +115,7 @@ final class TCPSocket {
             buffer.removeFirst(start); start = 0
         }
         let n = recv(fd, &chunk, chunk.count, 0)
-        if n <= 0 { throw StreamError("The camera stopped sending video.") }
+        if n <= 0 || Date() > deadline { throw StreamError("The camera stopped sending video.") }
         buffer.append(contentsOf: chunk[0..<n])
     }
 
@@ -128,6 +155,59 @@ final class TCPSocket {
             try fill()
         }
     }
+}
+
+/// The pair of local UDP ports that RTP video and its RTCP reports arrive on.
+final class UDPReceiver {
+    let port: UInt16
+    let fd: Int32
+    private let reports: Int32 // never read: it only needs to exist, so the reports aren't bounced back to the camera
+    private var datagram = [UInt8](repeating: 0, count: 65536)
+
+    init(family: Int32) throws {
+        for _ in 0..<50 {
+            let port = UInt16.random(in: 25000..<32000) * 2 // RTP uses an even port, RTCP the one after it
+            guard let a = UDPReceiver.bound(family, port) else { continue }
+            guard let b = UDPReceiver.bound(family, port + 1) else { Darwin.close(a); continue }
+            self.port = port; fd = a; reports = b
+            var size: Int32 = 2 << 20
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+            return
+        }
+        throw StreamError("Couldn't open a port to receive video.")
+    }
+
+    private static func bound(_ family: Int32, _ port: UInt16) -> Int32? {
+        let s = socket(family, SOCK_DGRAM, 0)
+        guard s >= 0 else { return nil }
+        var address = sockaddr_storage() // all zeros means any local address
+        let length = family == AF_INET6 ? MemoryLayout<sockaddr_in6>.size : MemoryLayout<sockaddr_in>.size
+        address.ss_len = UInt8(length)
+        address.ss_family = sa_family_t(family)
+        withUnsafeMutableBytes(of: &address) { $0.storeBytes(of: port.bigEndian, toByteOffset: 2, as: UInt16.self) }
+        let ok = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(s, $0, socklen_t(length)) == 0 }
+        }
+        if !ok { Darwin.close(s); return nil }
+        return s
+    }
+
+    /// Accepts packets only from the camera, and sends it one so that firewalls see the video as a reply.
+    func connect(to peer: (sockaddr_storage, socklen_t)) {
+        var address = peer.0
+        _ = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, peer.1) }
+        }
+        let hello: [UInt8] = [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] // an empty RTP packet
+        _ = send(fd, hello, hello.count, 0)
+    }
+
+    func read() -> [UInt8]? {
+        let n = recv(fd, &datagram, datagram.count, MSG_DONTWAIT)
+        return n > 0 ? Array(datagram[0..<n]) : nil
+    }
+
+    deinit { Darwin.close(fd); Darwin.close(reports) }
 }
 
 // MARK: - RTSP
@@ -208,8 +288,16 @@ final class RTSPClient {
     private var cseq = 0
     private var session: String?
     private var auth: RTSPAuth?
+    private let udp: Bool
+    /// Whether the camera got as far as being asked for video, and whether any arrived.
+    private(set) var askedForVideo = false
+    private(set) var gotVideo = false
 
-    init(socket: TCPSocket, url: String, username: String, password: String) {
+    /// How long video may stop before the connection counts as dead. It never recovers by itself.
+    private static let stallLimit = 3
+
+    init(socket: TCPSocket, url: String, username: String, password: String, udp: Bool) {
+        self.udp = udp
         self.socket = socket
         self.url = url
         self.username = username
@@ -233,30 +321,86 @@ final class RTSPClient {
         case let c?: track = base + c
         }
 
-        let setup = try request("SETUP", track, ["Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"])
+        askedForVideo = true
+        var receiver: UDPReceiver?
+        var transport = "RTP/AVP/TCP;unicast;interleaved=0-1"
+        if udp {
+            guard let family = socket.peerAddress(port: 0)?.0.ss_family else { throw StreamError("Lost connection to the camera.") }
+            let r = try UDPReceiver(family: Int32(family))
+            receiver = r
+            transport = "RTP/AVP;unicast;client_port=\(r.port)-\(r.port + 1)"
+        }
+        let setup = try request("SETUP", track, ["Transport": transport])
         guard let s = setup.headers["session"] else { throw StreamError("The camera didn't start a session.") }
         session = s.components(separatedBy: ";")[0].trimmingCharacters(in: .whitespaces)
+        // Without this the camera keeps sending UDP video for about a minute after the connection closes.
+        defer { try? send("TEARDOWN", url) }
+
+        if let receiver {
+            let port = setup.headers["transport"]?.components(separatedBy: "server_port=").dropFirst().first
+                .flatMap { UInt16($0.prefix { $0.isNumber }) }
+            guard let port, let peer = socket.peerAddress(port: port) else {
+                throw StreamError("The camera didn't say where its video comes from.")
+            }
+            receiver.connect(to: peer)
+        }
         _ = try request("PLAY", url, ["Range": "npt=0.000-"])
 
+        if let receiver {
+            try receive(from: receiver, isCancelled: isCancelled, packet: packet)
+        } else {
+            try receiveInterleaved(isCancelled: isCancelled, packet: packet)
+        }
+    }
+
+    private func receive(from receiver: UDPReceiver, isCancelled: () -> Bool, packet: ([UInt8]) -> Void) throws {
         var lastKeepalive = Date()
+        var deadline = Date(timeIntervalSinceNow: 5)
+        while !isCancelled() {
+            let ready = socket.wait(with: receiver.fd, milliseconds: 500)
+            if ready.other {
+                while let p = receiver.read() {
+                    packet(p)
+                    gotVideo = true
+                    deadline = Date(timeIntervalSinceNow: Double(Self.stallLimit))
+                }
+            }
+            if ready.here { _ = try readResponse() } // keep-alive replies, or the camera hanging up
+            if Date() > deadline { throw StreamError("The camera stopped sending video.") }
+            try keepAlive(&lastKeepalive)
+        }
+    }
+
+    private func receiveInterleaved(isCancelled: () -> Bool, packet: ([UInt8]) -> Void) throws {
+        var lastKeepalive = Date()
+        // A stalled camera can stop partway through a packet and still send RTCP reports,
+        // so the socket timeout alone doesn't notice. Only video moves the deadline.
+        socket.deadline = Date(timeIntervalSinceNow: 8)
         while !isCancelled() {
             if try socket.peekByte() == 0x24 { // '$' interleaved binary frame
                 let h = try socket.read(4)
                 let payload = try socket.read(Int(h[2]) << 8 | Int(h[3]))
-                if h[1] == 0 { packet(payload) }
+                if h[1] == 0 {
+                    packet(payload)
+                    if !gotVideo { gotVideo = true; socket.setReadTimeout(Self.stallLimit) }
+                    socket.deadline = Date(timeIntervalSinceNow: Double(Self.stallLimit))
+                }
             } else {
                 _ = try readResponse() // keep-alive replies
             }
-            if Date().timeIntervalSince(lastKeepalive) > 25 {
-                try send("GET_PARAMETER", url)
-                lastKeepalive = Date()
-            }
+            try keepAlive(&lastKeepalive)
         }
+    }
+
+    private func keepAlive(_ last: inout Date) throws {
+        guard Date().timeIntervalSince(last) > 25 else { return }
+        try send("GET_PARAMETER", url)
+        last = Date()
     }
 
     private func send(_ method: String, _ uri: String, _ extra: [String: String] = [:]) throws {
         cseq += 1
-        var lines = ["\(method) \(uri) RTSP/1.0", "CSeq: \(cseq)", "User-Agent: YiCamera/1.0"]
+        var lines = ["\(method) \(uri) RTSP/1.0", "CSeq: \(cseq)", "User-Agent: DoggieCam/1.0"]
         if let session { lines.append("Session: \(session)") }
         if auth != nil { lines.append("Authorization: \(auth!.header(method: method, uri: uri))") }
         for (k, v) in extra { lines.append("\(k): \(v)") }
@@ -352,6 +496,10 @@ struct SDP {
 
 final class H264Depacketizer {
     var onAccessUnit: ([[UInt8]]) -> Void = { _ in }
+    /// Something was lost, so frames can't be trusted until the next complete keyframe.
+    var onLoss: () -> Void = {}
+    private var damaged = false   // part of the current frame is missing
+    private var startLost = false // packets went missing just before the current frame
     private var nals = [[UInt8]]()
     private var fragment: [UInt8]?
     private var timestamp: UInt32?
@@ -371,9 +519,18 @@ final class H264Depacketizer {
         if p[0] & 0x20 != 0 { end -= Int(p[end - 1]) }
         guard offset < end else { return }
 
-        if let last = lastSeq, seq != last &+ 1 { fragment = nil } // packet lost mid-fragment
+        var gap = false
+        if let last = lastSeq {
+            let step = Int16(bitPattern: seq &- last)
+            if step <= 0 { return } // a late or repeated packet, already counted as lost
+            gap = step > 1
+        }
         lastSeq = seq
-        if let t = timestamp, t != ts { flush() }
+        if gap { fragment = nil; damaged = true; onLoss() }
+        if timestamp != ts {
+            flush()
+            startLost = gap
+        }
         timestamp = ts
 
         let type = p[offset] & 0x1f
@@ -408,8 +565,14 @@ final class H264Depacketizer {
     }
 
     private func flush() {
-        if !nals.isEmpty { onAccessUnit(nals) }
+        if startLost, let slice = nals.first(where: { (1...5).contains($0[0] & 0x1f) }) {
+            // A frame's first slice starts at block 0, which is coded as a leading 1 bit.
+            if slice.count < 2 || slice[1] & 0x80 == 0 { damaged = true }
+        }
+        if !nals.isEmpty && !damaged { onAccessUnit(nals) }
         nals.removeAll()
+        damaged = false
+        startLost = false
     }
 }
 
@@ -421,7 +584,10 @@ final class H264Decoder {
     private var pps: [UInt8]?
     private var format: CMVideoFormatDescription?
     private var session: VTDecompressionSession?
-    private var waitingForKeyframe = true
+    /// While true, nothing is shown and the last good picture stays up.
+    private(set) var waitingForKeyframe = true
+
+    func waitForKeyframe() { waitingForKeyframe = true }
 
     func setParameterSets(_ s: [UInt8], _ p: [UInt8]) {
         if s != sps || p != pps { sps = s; pps = p; reset() }
@@ -518,7 +684,7 @@ final class H264Decoder {
 
 /// Runs the connection on a background thread and reconnects automatically.
 final class CameraStream {
-    enum Status { case connecting, live, failed(String) }
+    enum Status { case connecting, live(reduced: Bool), failed(String) }
 
     var onFrame: (CVPixelBuffer) -> Void = { _ in }
     var onStatus: (Status) -> Void = { _ in }
@@ -526,6 +692,7 @@ final class CameraStream {
     private final class Run {
         private let lock = NSLock()
         private var _cancelled = false
+        let finished = DispatchSemaphore(value: 0)
         var socket: TCPSocket?
         var cancelled: Bool { lock.lock(); defer { lock.unlock() }; return _cancelled }
         func cancel() {
@@ -537,14 +704,26 @@ final class CameraStream {
 
     private var current: Run?
 
-    func start(host: String, port: Int, path: String, username: String, password: String) {
+    /// `preferUDP` is for HD: over TCP the camera drops a viewer for good whenever its Wi-Fi briefly falls behind.
+    /// UDP loses a few packets instead. If no video gets through, the next attempt uses the other method.
+    /// `fallbackPath` is a lighter stream to switch to when too much is lost to show a steady picture.
+    func start(host: String, port: Int, path: String, username: String, password: String, preferUDP: Bool,
+               fallbackPath: String? = nil) {
         stop()
         let run = Run()
         current = run
-        let url = "rtsp://\(host):\(port)/\(path)"
         let thread = Thread { [weak self] in
+            defer { run.finished.signal() }
+            var udp = preferUDP
+            var reduced = false
             while !run.cancelled {
                 self?.report(.connecting, run)
+                let url = "rtsp://\(host):\(port)/\(reduced ? fallbackPath ?? path : path)"
+                let canReduce = udp && !reduced && fallbackPath != nil
+                let isReduced = reduced
+                var tooLossy = false
+                var client: RTSPClient?
+                var hadVideo: Bool { client?.gotVideo ?? false }
                 do {
                     let socket = try TCPSocket(host: host, port: port, timeout: 8)
                     run.attach(socket)
@@ -556,18 +735,37 @@ final class CameraStream {
                     decoder.onFrame = { [weak self] image in
                         DispatchQueue.main.async {
                             guard let self, self.current === run else { return }
-                            if !live { live = true; self.onStatus(.live) }
+                            if !live { live = true; self.onStatus(.live(reduced: isReduced)) }
                             self.onFrame(image)
                         }
                     }
                     let depacketizer = H264Depacketizer()
                     depacketizer.onAccessUnit = { decoder.decode($0) }
-                    let client = RTSPClient(socket: socket, url: url, username: username, password: password)
-                    try client.play(sprops: { if let p = $0 { decoder.setParameterSets(p.0, p.1) } },
-                                    isCancelled: { run.cancelled },
-                                    packet: depacketizer.handle)
+                    depacketizer.onLoss = { decoder.waitForKeyframe() }
+                    // Seconds the picture has been on hold. Good video slowly pays it back,
+                    // so both one long hold and many short ones count as too lossy.
+                    var held = 0.0
+                    var lastPacket = Date()
+                    let c = RTSPClient(socket: socket, url: url, username: username, password: password, udp: udp)
+                    client = c
+                    try c.play(sprops: { if let p = $0 { decoder.setParameterSets(p.0, p.1) } },
+                               isCancelled: { run.cancelled || tooLossy },
+                               packet: {
+                                   depacketizer.handle($0)
+                                   let now = Date()
+                                   let elapsed = now.timeIntervalSince(lastPacket)
+                                   lastPacket = now
+                                   held = decoder.waitingForKeyframe ? held + elapsed : max(0, held - elapsed / 4)
+                                   if canReduce && held > 5 { tooLossy = true }
+                               })
+                    if tooLossy { reduced = true; udp = false; continue }
                 } catch {
                     if run.cancelled { break }
+                    if hadVideo { // it was working, so reconnect at once and keep the last picture up
+                        Thread.sleep(forTimeInterval: 0.3)
+                        continue
+                    }
+                    if preferUDP, !reduced, client?.askedForVideo == true { udp.toggle() }
                     self?.report(.failed(error.localizedDescription), run)
                 }
                 for _ in 0..<30 where !run.cancelled { Thread.sleep(forTimeInterval: 0.1) }
@@ -578,8 +776,10 @@ final class CameraStream {
         thread.start()
     }
 
-    func stop() {
+    /// `wait` gives the camera a moment to be told, for when the app is about to quit.
+    func stop(wait: Bool = false) {
         current?.cancel()
+        if wait { _ = current?.finished.wait(timeout: .now() + 1) }
         current = nil
     }
 

@@ -33,6 +33,17 @@ struct CameraSettings {
 
     /// yi-hack-v5: ch0_0 is the 1080p stream, ch0_1 the 360p one.
     var streamPath: String { highQuality ? "ch0_0.h264" : "ch0_1.h264" }
+
+    /// A request to the camera's web server, signed in if a username is set.
+    func request(_ path: String) -> URLRequest? {
+        guard !host.isEmpty, let url = URL(string: "http://\(host):\(httpPort)/\(path)") else { return nil }
+        var request = URLRequest(url: url)
+        if !username.isEmpty {
+            let token = Data("\(username):\(password)".utf8).base64EncodedString()
+            request.setValue("Basic \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
 }
 
 enum Keychain {
@@ -126,6 +137,7 @@ final class ViewerController: NSObject, NSWindowDelegate {
     private var settings = CameraSettings.load()
     private var lastFrame: CVPixelBuffer?
     private var isLive = false
+    private var clips: ClipsController?
 
     private let bar = NSVisualEffectView()
     private let statusDot = NSView()
@@ -140,7 +152,7 @@ final class ViewerController: NSObject, NSWindowDelegate {
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
-        window.title = "Yi Camera"
+        window.title = "Doggie Cam"
         window.titlebarAppearsTransparent = true
         window.backgroundColor = .black
         window.contentAspectRatio = NSSize(width: 16, height: 9)
@@ -210,6 +222,7 @@ final class ViewerController: NSObject, NSWindowDelegate {
             iconButton("arrow.right", "Pan right (→)", #selector(panRight), continuous: true),
             divider(), quality,
             iconButton("camera", "Save snapshot to Pictures (⌘S)", #selector(snapshot)),
+            iconButton("film.stack", "Browse recorded clips (⌘B)", #selector(showClips)),
             iconButton("gearshape", "Camera settings (⌘,)", #selector(showSettings)),
         ])
         stack.spacing = 10
@@ -283,7 +296,8 @@ final class ViewerController: NSObject, NSWindowDelegate {
         guard !settings.host.isEmpty else { return }
         isLive = false
         stream.start(host: settings.host, port: settings.rtspPort, path: settings.streamPath,
-                     username: settings.username, password: settings.password)
+                     username: settings.username, password: settings.password,
+                     preferUDP: settings.highQuality, fallbackPath: settings.highQuality ? "ch0_1.h264" : nil)
     }
 
     private func update(status: CameraStream.Status) {
@@ -292,9 +306,9 @@ final class ViewerController: NSObject, NSWindowDelegate {
             setStatus(isLive ? "Reconnecting…" : "Connecting to \(settings.host)…", .systemYellow)
             if lastFrame == nil { showMessage("Connecting to camera at \(settings.host)…") }
             isLive = false
-        case .live:
+        case .live(let reduced):
             isLive = true
-            setStatus("Live · \(settings.highQuality ? "1080p" : "360p")", .systemGreen)
+            setStatus(reduced ? "Live · 360p (Wi-Fi too weak for HD, ⌘R to retry)" : "Live · \(settings.highQuality ? "1080p" : "360p")", .systemGreen)
             showMessage(nil)
             scheduleHide()
         case .failed(let text):
@@ -359,14 +373,8 @@ final class ViewerController: NSObject, NSWindowDelegate {
     @objc private func panDown() { pan("down") }
 
     private func pan(_ direction: String) {
-        guard !settings.host.isEmpty,
-              let url = URL(string: "http://\(settings.host):\(settings.httpPort)/cgi-bin/ptz.sh?dir=\(direction)&time=0.3")
-        else { return }
-        var request = URLRequest(url: url, timeoutInterval: 5)
-        if !settings.username.isEmpty {
-            let token = Data("\(settings.username):\(settings.password)".utf8).base64EncodedString()
-            request.setValue("Basic \(token)", forHTTPHeaderField: "Authorization")
-        }
+        guard var request = settings.request("cgi-bin/ptz.sh?dir=\(direction)&time=0.3") else { return }
+        request.timeoutInterval = 5
         URLSession.shared.dataTask(with: request) { [weak self] _, response, error in
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard error != nil || code != 200 else { return }
@@ -383,14 +391,14 @@ final class ViewerController: NSObject, NSWindowDelegate {
         let context = CIContext()
         guard let cg = context.createCGImage(image, from: image.extent),
               let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { return }
-        let folder = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("Yi Camera")
+        let folder = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("Doggie Cam")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         let file = folder.appendingPathComponent("Snapshot \(f.string(from: Date())).png")
         do {
             try png.write(to: file)
-            flash("Saved to Pictures › Yi Camera")
+            flash("Saved to Pictures › Doggie Cam")
         } catch {
             flash("Couldn't save snapshot")
         }
@@ -411,6 +419,12 @@ final class ViewerController: NSObject, NSWindowDelegate {
         let on = window.level != .floating
         window.level = on ? .floating : .normal
         UserDefaults.standard.set(on, forKey: "keepOnTop")
+    }
+
+    @MainActor @objc func showClips() {
+        guard !settings.host.isEmpty else { showSettings(); return }
+        if clips?.window.isVisible != true && clips?.window.isMiniaturized != true { clips = ClipsController(settings: settings) }
+        clips?.window.makeKeyAndOrderFront(nil)
     }
 
     var keepsOnTop: Bool { window.level == .floating }
@@ -450,6 +464,7 @@ final class ViewerController: NSObject, NSWindowDelegate {
             self.settings.username = user.stringValue.trimmingCharacters(in: .whitespaces)
             self.settings.password = pass.stringValue
             self.settings.save()
+            self.clips?.window.close() // it still points at the old camera
             self.lastFrame = nil
             if h.isEmpty {
                 self.stream.stop()
@@ -460,7 +475,15 @@ final class ViewerController: NSObject, NSWindowDelegate {
         }
     }
 
-    func windowWillClose(_ notification: Notification) { stream.stop() }
+    func windowWillClose(_ notification: Notification) {
+        stream.stop(wait: true) // closing the window quits the app
+        clips?.window.close()
+    }
+
+    @MainActor func shutDown() {
+        stream.stop(wait: true)
+        clips?.shutDown()
+    }
 }
 
 // MARK: - App
@@ -477,12 +500,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    func applicationWillTerminate(_ notification: Notification) { viewer.shutDown() }
+
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(toggleKeepOnTop(_:)) { item.state = viewer.keepsOnTop ? .on : .off }
         return true
     }
 
     @objc func showSettings() { viewer.showSettings() }
+    @MainActor @objc func showClips() { viewer.showClips() }
     @objc func reconnect() { viewer.connect() }
     @objc func snapshot() { viewer.snapshot() }
     @objc func toggleQuality() { viewer.toggleQuality() }
@@ -502,18 +528,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             i.keyEquivalentModifierMask = mods
             return i
         }
-        add("Yi Camera", [
-            item("About Yi Camera", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
+        add("Doggie Cam", [
+            item("About Doggie Cam", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
             .separator(),
             item("Settings…", #selector(showSettings), ","),
             .separator(),
-            item("Hide Yi Camera", #selector(NSApplication.hide(_:)), "h"),
+            item("Hide Doggie Cam", #selector(NSApplication.hide(_:)), "h"),
             item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
             .separator(),
-            item("Quit Yi Camera", #selector(NSApplication.terminate(_:)), "q"),
+            item("Quit Doggie Cam", #selector(NSApplication.terminate(_:)), "q"),
         ])
         add("Camera", [
             item("Save Snapshot", #selector(snapshot), "s"),
+            item("Browse Clips…", #selector(showClips), "b"),
             item("Reconnect", #selector(reconnect), "r"),
             item("Switch HD / SD", #selector(toggleQuality), "d"),
         ])
